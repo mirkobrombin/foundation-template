@@ -1,0 +1,322 @@
+package template
+
+import jsontree
+import octets
+import reals
+import std.format
+import std.text
+import unicode
+import uri
+import vec
+
+fn isOneOf(name String, names [String]) bool {
+    for one in names {
+        if one == name return true
+    }
+    false
+}
+
+// Tells what is wrong with a filter and the count of its values, or nothing.
+fn filterFault(name String, count usize) String {
+    const plain = [
+        "upper", "lower", "title", "capitalize", "trim", "length", "first",
+        "last", "safe", "escape", "json", "url", "abs"
+    ]
+    var wanted usize = 0
+    if isOneOf(name, ["default", "join", "fixed", "truncate"]) {
+        wanted = 1
+    } else {
+        if name == "replace" {
+            wanted = 2
+        } else {
+            if !isOneOf(name, plain) {
+                return "the filter is not known: " + text.Copy(name)
+            }
+        }
+    }
+    if count == wanted return ""
+    "the filter " + text.Copy(name) + " takes " +
+        format.U64(u64.From(wanted)) + " values"
+}
+
+fn missingOr(value value) bool {
+    match value {
+        missing(name): true
+        nothing: true
+        _: false
+    }
+}
+
+fn argument(more vec.Vec<value>, at usize) value {
+    const out = more.At(at, copyValue) else {
+        return .nothing
+    }
+    out
+}
+
+fn defaultOf(value value, $other value) value {
+    if missingOr(value) return other
+    copyValue(value)
+}
+
+fn filtered(
+    name String,
+    value value,
+    more vec.Vec<value>,
+    data jsontree.Document
+) Result<value, String> {
+    if name == "default" return .Ok(defaultOf(value, argument(more, 0)))
+    if name == "length" return lengthOf(value, data)
+    if name == "first" return endOf(value, data, true)
+    if name == "last" return endOf(value, data, false)
+    if name == "join" return joinedList(value, argument(more, 0), data)
+    if name == "json" return .Ok(.markup(jsonOf(value, data)))
+    if name == "abs" || name == "fixed" {
+        return numberFilter(name, value, argument(more, 0))
+    }
+    const source = written(value, data) else reason {
+        return .Err(reason)
+    }
+    filteredText(name, source, isMarkup(value), more)
+}
+
+fn filteredText(
+    name String,
+    source String,
+    isHTML bool,
+    more vec.Vec<value>
+) Result<value, String> {
+    if name == "truncate" return truncated(source, argument(more, 0))
+    if name == "replace" {
+        return replaced(source, argument(more, 0), argument(more, 1))
+    }
+    if name == "safe" return .Ok(.markup(text.Copy(source)))
+    if name == "escape" {
+        if isHTML return .Ok(.markup(text.Copy(source)))
+        return .Ok(.markup(Escape(source)))
+    }
+    if name == "url" return .Ok(.text(uri.Encode(source, .Parameter)))
+    .Ok(.text(changed(name, source)))
+}
+
+fn changed(name String, source String) String {
+    if name == "upper" return unicode.Upper(source)
+    if name == "lower" return unicode.Lower(source)
+    if name == "title" return unicode.Title(source)
+    if name == "trim" return trimmed(source)
+    // Only the first letter is large.
+    const codes = unicode.Codes(source)
+    var first = vec.NewWords()
+    var rest = vec.NewWords()
+    var at usize = 0
+    while at < codes.Len() {
+        if at == 0 {
+            first.Push(codes.At(at))
+        } else {
+            rest.Push(codes.At(at))
+        }
+        at += 1
+    }
+    unicode.Title(unicode.FromCodes(first)) +
+        unicode.Lower(unicode.FromCodes(rest))
+}
+
+fn trimmed(source String) String {
+    const data = octets.FromText(source)
+    var from usize = 0
+    var end = data.Len()
+    while from < end && isBlank(data.At(from)) {
+        from += 1
+    }
+    while end > from && isBlank(data.At(end - 1)) {
+        end -= 1
+    }
+    part(data, from, end)
+}
+
+fn lengthOf(
+    value value,
+    data jsontree.Document
+) Result<value, String> {
+    var count usize = 0
+    match value {
+        node(node): {
+            count = data.Len(node)
+        }
+        _: {
+            const source = textOf(value) else {
+                return .Err("only a text, a list or a map has a length")
+            }
+            count = unicode.Codes(source).Len()
+        }
+    }
+    .Ok(.integer(octets.Signed(u64.From(count))))
+}
+
+fn endOf(
+    value value,
+    data jsontree.Document,
+    isFirst bool
+) Result<value, String> {
+    match value {
+        node(node): {
+            const count = data.Len(node)
+            const last = count - 1 if count > 0 else 0
+            const place usize = 0
+            const item = data.Item(node, place if isFirst else last) else {
+                return .Ok(.missing("an item"))
+            }
+            .Ok(valueOf(data, item))
+        }
+        _: .Err("only a list has a first and a last item")
+    }
+}
+
+fn joinedList(
+    value value,
+    sign value,
+    data jsontree.Document
+) Result<value, String> {
+    const between = written(sign, data) else reason {
+        return .Err(reason)
+    }
+    match value {
+        node(node): {
+            var out = vec.NewText()
+            var isFirst = true
+            data.Each(
+                node,
+                fn(
+                    item jsontree.Node
+                ) void capture(data, between, &out, &isFirst) {
+                    if !isFirst {
+                        out.Add(between)
+                    }
+                    isFirst = false
+                    const one = written(valueOf(data, item), data) else {
+                        return
+                    }
+                    out.Add(one)
+                }
+            )
+            .Ok(.text(out.Take()))
+        }
+        _: .Err("only a list can be joined")
+    }
+}
+
+// Writes a value as JSON that can stand inside of a script.
+fn jsonOf(value value, data jsontree.Document) String {
+    var out = jsontree.NewWriter()
+    match value {
+        node(node): {
+            return hidden(data.TextOf(node))
+        }
+        truth(is): out.Bool(is)
+        integer(number): out.Integer(number)
+        float(number): out.Float(number)
+        text(written): out.String(written)
+        markup(written): out.String(written)
+        _: out.Null()
+    }
+    const done = out.Finish() else {
+        return "null"
+    }
+    hidden(done)
+}
+
+// Hides the signs that would end a script, which JSON lets stand only inside
+// of texts.
+fn hidden(source String) String {
+    const data = octets.FromText(source)
+    const digits = octets.FromText("0123456789abcdef")
+    var out = octets.New()
+    var at usize = 0
+    while at < data.Len() {
+        const code = data.At(at)
+        if code == 60 || code == 62 || code == 38 || code == 39 {
+            out.AddText("\\u00")
+            out.Push(digits.At(usize.From(code / 16)))
+            out.Push(digits.At(usize.From(code % 16)))
+        } else {
+            out.Push(code)
+        }
+        at += 1
+    }
+    part(out, 0, out.Len())
+}
+
+fn numberFilter(
+    name String,
+    source value,
+    digits value
+) Result<value, String> {
+    const number = realOf(source) else {
+        return .Err("only a number can be used with " + text.Copy(name))
+    }
+    if name == "abs" {
+        const whole = wholeOf(source) else {
+            return .Ok(.float(reals.Abs(number)))
+        }
+        if whole >= 0 return .Ok(.integer(whole))
+        if whole < -9223372036854775807 return .Err("a number is too large")
+        return .Ok(.integer(0 - whole))
+    }
+    const count = wholeOf(digits) else {
+        return .Err("the count of digits is no number")
+    }
+    const small = u32.From(count) else {
+        return .Err("there are at most 17 digits")
+    }
+    if small > 17 return .Err("there are at most 17 digits")
+    .Ok(.text(reals.Fixed(number, small)))
+}
+
+// Cuts a text to some characters, and marks that something is missing.
+fn truncated(source String, most value) Result<value, String> {
+    const count = wholeOf(most) else {
+        return .Err("the length is no number")
+    }
+    if count < 1 return .Err("the length must be at least 1")
+    const signs = unicode.Graphemes(source)
+    if octets.Signed(u64.From(signs.Len())) <= count {
+        return .Ok(.text(text.Copy(source)))
+    }
+    const end = usize.From(octets.Unsigned(count)) - 1
+    var out = vec.NewText()
+    signs.Each(fn(at usize, sign String) void capture(end, &out) {
+        if at < end {
+            out.Add(sign)
+        }
+    })
+    out.Add("…")
+    .Ok(.text(out.Take()))
+}
+
+fn replaced(
+    source String,
+    old value,
+    next value
+) Result<value, String> {
+    const wanted = textOf(old) else {
+        return .Err("only texts can be replaced")
+    }
+    const other = textOf(next) else {
+        return .Err("only texts can be replaced")
+    }
+    if wanted == "" return .Err("an empty text cannot be replaced")
+    const data = octets.FromText(source)
+    const key = octets.FromText(wanted)
+    var out = octets.New()
+    var from usize = 0
+    while true {
+        const at = data.FindPart(key, from) else {
+            break
+        }
+        out.AddPart(data, from, at)
+        out.AddText(other)
+        from = at + key.Len()
+    }
+    out.AddPart(data, from, data.Len())
+    .Ok(.text(part(out, 0, out.Len())))
+}

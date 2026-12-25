@@ -1,0 +1,408 @@
+package template
+
+import std.parse
+import std.text
+import vec
+
+// What a step of an expression does with the values before it.
+enum act {
+    // Puts a value.
+    text
+    integer
+    float
+    yes
+    no
+    nothing
+    // Looks a name up.
+    name
+    // Takes a field or an item of a value.
+    field
+    item
+    // Work on one value or on two.
+    not
+    minus
+    two
+    // Calls a filter with the values after the first one.
+    filter
+    isDefined
+    isNothing
+    // Take only one of their branches: `a` is the condition.
+    and
+    or
+    choice
+    super
+}
+
+// A step of an expression, whose parts are other steps by their places.
+struct step {
+    act act
+    text String
+    a usize
+    b usize
+    c usize
+    more vec.Words
+}
+
+// The steps of all expressions of a template.
+struct steps {
+    all vec.Vec<step>
+
+    fn put(&self, $one step) usize {
+        self.all.Push($one)
+        self.all.Len() - 1
+    }
+
+    fn simple(&self, act act, word String, a usize, b usize) usize {
+        self.put(step {
+            act = act
+            text = text.Copy(word)
+            a = a
+            b = b
+            c = 0
+            more = vec.NewWords()
+        })
+    }
+}
+
+// Reads the words of an expression.
+struct reader {
+    words vec.Vec<token>
+    at usize
+    depth usize
+    steps steps
+
+    fn peek(self) token {
+        const out = self.words.At(self.at, copyToken) else {
+            return token { sort = .end text = "" }
+        }
+        out
+    }
+
+    // Takes a sign or a word of the language when it is next.
+    fn takes(&self, wanted String) bool {
+        const next = self.peek()
+        const isIt = next.text == wanted &&
+            (next.sort == .sign || next.sort == .name)
+        if isIt {
+            self.at += 1
+        }
+        isIt
+    }
+
+    fn name(&self) Result<String, String> {
+        const next = self.peek()
+        if next.sort != .name return .Err("a name is missing")
+        self.at += 1
+        .Ok(text.Copy(next.text))
+    }
+
+    fn isDone(self) bool {
+        self.at >= self.words.Len()
+    }
+}
+
+fn copyToken(from token) token {
+    from.copy()
+}
+
+fn readChoice(&from reader) Result<usize, String> {
+    from.depth += 1
+    if from.depth > 60 return .Err("an expression is too deep")
+    const yes = readOr(&from) else reason {
+        return .Err(reason)
+    }
+    if !from.takes("if") {
+        from.depth -= 1
+        return .Ok(yes)
+    }
+    const condition = readOr(&from) else reason {
+        return .Err(reason)
+    }
+    var no = from.steps.simple(.nothing, "", 0, 0)
+    if from.takes("else") {
+        const other = readChoice(&from) else reason {
+            return .Err(reason)
+        }
+        no = other
+    }
+    from.depth -= 1
+    .Ok(from.steps.put(step {
+        act = .choice
+        text = ""
+        a = condition
+        b = yes
+        c = no
+        more = vec.NewWords()
+    }))
+}
+
+fn readOr(&from reader) Result<usize, String> {
+    const first = readAnd(&from) else reason {
+        return .Err(reason)
+    }
+    var left = first
+    while from.takes("or") {
+        const right = readAnd(&from) else reason {
+            return .Err(reason)
+        }
+        const both = from.steps.simple(.or, "", left, right)
+        left = both
+    }
+    .Ok(left)
+}
+
+fn readAnd(&from reader) Result<usize, String> {
+    const first = readNot(&from) else reason {
+        return .Err(reason)
+    }
+    var left = first
+    while from.takes("and") {
+        const right = readNot(&from) else reason {
+            return .Err(reason)
+        }
+        const both = from.steps.simple(.and, "", left, right)
+        left = both
+    }
+    .Ok(left)
+}
+
+fn readNot(&from reader) Result<usize, String> {
+    var count = 0
+    while from.takes("not") {
+        count += 1
+    }
+    const value = readCompare(&from) else reason {
+        return .Err(reason)
+    }
+    var out = value
+    while count > 0 {
+        const next = from.steps.simple(.not, "", out, 0)
+        out = next
+        count -= 1
+    }
+    .Ok(out)
+}
+
+fn compareSign(&from reader) String {
+    const signs = ["==", "!=", "<=", ">=", "<", ">", "in"]
+    for sign in signs {
+        if from.takes(sign) return text.Copy(sign)
+    }
+    if from.peek().text != "not" return ""
+    from.at += 1
+    if from.takes("in") return "not in"
+    from.at -= 1
+    ""
+}
+
+fn readCompare(&from reader) Result<usize, String> {
+    const left = readSum(&from) else reason {
+        return .Err(reason)
+    }
+    const sign = compareSign(&from)
+    if sign == "" return .Ok(left)
+    const right = readSum(&from) else reason {
+        return .Err(reason)
+    }
+    if from.peek().sort == .sign && compareSign(&from) != "" {
+        return .Err("comparisons do not follow each other: use `and`")
+    }
+    .Ok(from.steps.simple(.two, sign, left, right))
+}
+
+// Reads values that signs of the same strength join.
+fn readRow(
+    &from reader,
+    signs [String],
+    next fn(&reader) Result<usize, String>
+) Result<usize, String> {
+    const first = next(&from) else reason {
+        return .Err(reason)
+    }
+    var left = first
+    while true {
+        var sign = ""
+        for one in signs {
+            if sign == "" && from.takes(one) {
+                sign = text.Copy(one)
+            }
+        }
+        if sign == "" {
+            break
+        }
+        const right = next(&from) else reason {
+            return .Err(reason)
+        }
+        const both = from.steps.simple(.two, sign, left, right)
+        left = both
+    }
+    .Ok(left)
+}
+
+fn readSum(&from reader) Result<usize, String> {
+    readRow(&from, ["+", "-"], readJoin)
+}
+
+fn readJoin(&from reader) Result<usize, String> {
+    readRow(&from, ["~"], readProduct)
+}
+
+fn readProduct(&from reader) Result<usize, String> {
+    readRow(&from, ["*", "//", "/", "%"], readFiltered)
+}
+
+fn readFiltered(&from reader) Result<usize, String> {
+    const value = readSigned(&from) else reason {
+        return .Err(reason)
+    }
+    var out = value
+    while true {
+        if from.takes("|") {
+            const next = readFilter(&from, out) else reason {
+                return .Err(reason)
+            }
+            out = next
+            continue
+        }
+        if !from.takes("is") {
+            break
+        }
+        const isTurned = from.takes("not")
+        const name = from.name() else reason {
+            return .Err(reason)
+        }
+        if name != "defined" && name != "none" {
+            return .Err("the test is not known: " + name)
+        }
+        const act = act.isDefined if name == "defined" else act.isNothing
+        const next = from.steps.simple(act, "", out, 0)
+        out = next
+        if isTurned {
+            const other = from.steps.simple(.not, "", next, 0)
+            out = other
+        }
+    }
+    .Ok(out)
+}
+
+fn readFilter(&from reader, value usize) Result<usize, String> {
+    const name = from.name() else reason {
+        return .Err(reason)
+    }
+    var more = vec.NewWords()
+    if from.takes("(") {
+        while !from.takes(")") {
+            const one = readChoice(&from) else reason {
+                return .Err(reason)
+            }
+            more.Push(u64.From(one))
+            if !from.takes(",") && from.peek().text != ")" {
+                return .Err("a bracket is not closed")
+            }
+        }
+    }
+    const fault = filterFault(name, more.Len())
+    if fault != "" return .Err(fault)
+    .Ok(from.steps.put(step {
+        act = .filter
+        text = name
+        a = value
+        b = 0
+        c = 0
+        more = more
+    }))
+}
+
+fn readSigned(&from reader) Result<usize, String> {
+    if from.takes("+") return readSigned(&from)
+    if !from.takes("-") return readPath(&from)
+    from.depth += 1
+    if from.depth > 60 return .Err("an expression is too deep")
+    const value = readSigned(&from) else reason {
+        return .Err(reason)
+    }
+    from.depth -= 1
+    .Ok(from.steps.simple(.minus, "", value, 0))
+}
+
+fn readPath(&from reader) Result<usize, String> {
+    const first = readValue(&from) else reason {
+        return .Err(reason)
+    }
+    var out = first
+    while true {
+        if from.takes(".") {
+            const next = from.peek()
+            if next.sort != .name && next.sort != .integer {
+                return .Err("a name is missing after a point")
+            }
+            from.at += 1
+            const field = from.steps.simple(.field, next.text, out, 0)
+            out = field
+            continue
+        }
+        if !from.takes("[") {
+            break
+        }
+        const place = readChoice(&from) else reason {
+            return .Err(reason)
+        }
+        if !from.takes("]") return .Err("a bracket is not closed")
+        const item = from.steps.simple(.item, "", out, place)
+        out = item
+    }
+    .Ok(out)
+}
+
+fn readValue(&from reader) Result<usize, String> {
+    if from.takes("(") {
+        const inner = readChoice(&from) else reason {
+            return .Err(reason)
+        }
+        if !from.takes(")") return .Err("a bracket is not closed")
+        return .Ok(inner)
+    }
+    const next = from.peek()
+    from.at += 1
+    match next.sort {
+        string: .Ok(from.steps.simple(.text, next.text, 0, 0))
+        integer: {
+            const value = parse.I64(next.text) else {
+                return .Err("a number is too large")
+            }
+            .Ok(from.steps.simple(.integer, next.text, 0, 0))
+        }
+        float: .Ok(from.steps.simple(.float, next.text, 0, 0))
+        name: readName(&from, next.text)
+        sign: .Err("a value is missing before " + next.text)
+        end: .Err("a value is missing")
+    }
+}
+
+fn readName(&from reader, name String) Result<usize, String> {
+    if name == "true" || name == "True" {
+        return .Ok(from.steps.simple(.yes, "", 0, 0))
+    }
+    if name == "false" || name == "False" {
+        return .Ok(from.steps.simple(.no, "", 0, 0))
+    }
+    if name == "none" || name == "None" {
+        return .Ok(from.steps.simple(.nothing, "", 0, 0))
+    }
+    if isKept(name) return .Err("a value is missing before " + text.Copy(name))
+    if name == "super" && from.takes("(") {
+        if !from.takes(")") return .Err("a bracket is not closed")
+        return .Ok(from.steps.simple(.super, "", 0, 0))
+    }
+    .Ok(from.steps.simple(.name, name, 0, 0))
+}
+
+// Tells whether a word belongs to the language, so that nothing can have it as
+// a name.
+fn isKept(name String) bool {
+    const words = ["and", "or", "not", "in", "is", "if", "else"]
+    for word in words {
+        if word == name return true
+    }
+    false
+}

@@ -1,0 +1,422 @@
+package template
+
+import jsontree
+import octets
+import reals
+import std.format
+import std.text
+
+// Where a loop is.
+struct round {
+    at usize
+    count usize
+}
+
+// What an expression gives.
+enum value {
+    // Is not there. The text tells what was looked for.
+    missing(String)
+    nothing
+    truth(bool)
+    integer(i64)
+    float(f64)
+    text(String)
+    // Is a text that is HTML already.
+    markup(String)
+    // Is a list or a map of the data.
+    node(jsontree.Node)
+    loop(round)
+}
+
+fn copyValue(from value) value {
+    match from {
+        missing(name): .missing(text.Copy(name))
+        nothing: .nothing
+        truth(is): .truth(is)
+        integer(number): .integer(number)
+        float(number): .float(number)
+        text(written): .text(text.Copy(written))
+        markup(written): .markup(text.Copy(written))
+        node(node): .node(node)
+        loop(round): .loop(round { at = round.at count = round.count })
+    }
+}
+
+// Reads a value of the data.
+fn valueOf(data jsontree.Document, node jsontree.Node) value {
+    match data.Kind(node) {
+        Null: .nothing
+        Bool: .truth(isYes(data, node))
+        Integer: numberOf(data, node)
+        Float: numberOf(data, node)
+        String: .text(stringOf(data, node))
+        List: .node(node)
+        Map: .node(node)
+    }
+}
+
+fn isYes(data jsontree.Document, node jsontree.Node) bool {
+    const out = data.AsBool(node) else {
+        return false
+    }
+    out
+}
+
+fn numberOf(data jsontree.Document, node jsontree.Node) value {
+    const whole = data.AsInteger(node) else {
+        const number = data.AsFloat(node) else {
+            return .nothing
+        }
+        return .float(number)
+    }
+    .integer(whole)
+}
+
+fn stringOf(data jsontree.Document, node jsontree.Node) String {
+    const out = data.AsString(node) else {
+        return ""
+    }
+    out
+}
+
+fn isTrue(value value, data jsontree.Document) bool {
+    match value {
+        missing(name): false
+        nothing: false
+        truth(is): is
+        integer(number): number != 0
+        float(number): number != 0.0
+        text(written): written != ""
+        markup(written): written != ""
+        node(node): data.Len(node) > 0
+        loop(round): true
+    }
+}
+
+// Writes a value as text, without escapes.
+fn written(value value, data jsontree.Document) Result<String, String> {
+    match value {
+        missing(name): .Err(text.Copy(name) + " is not there")
+        nothing: .Ok("")
+        truth(is): .Ok("true" if is else "false")
+        integer(number): .Ok(format.I64(number))
+        float(number): .Ok(reals.Shortest(number))
+        text(written): .Ok(text.Copy(written))
+        markup(written): .Ok(text.Copy(written))
+        node(node): .Ok(data.TextOf(node))
+        loop(round): .Err("`loop` is no text")
+    }
+}
+
+// Writes the signs of HTML so that they are only text.
+fn Escape(value String) String {
+    const data = octets.FromText(value)
+    var out = octets.New()
+    var at usize = 0
+    while at < data.Len() {
+        const code = data.At(at)
+        const name = signName(code)
+        if name == "" {
+            out.Push(code)
+        } else {
+            out.AddText(name)
+        }
+        at += 1
+    }
+    part(out, 0, out.Len())
+}
+
+fn signName(code u64) String {
+    if code == 38 return "&amp;"
+    if code == 60 return "&lt;"
+    if code == 62 return "&gt;"
+    if code == 34 return "&#34;"
+    if code == 39 return "&#39;"
+    ""
+}
+
+// Returns a number as a real one, or nothing for what is no number.
+fn realOf(value value) Option<f64> {
+    match value {
+        integer(number): .Some(reals.Of(number))
+        float(number): .Some(number)
+        _: .None
+    }
+}
+
+fn wholeOf(value value) Option<i64> {
+    match value {
+        integer(number): .Some(number)
+        _: .None
+    }
+}
+
+fn textOf(value value) Option<String> {
+    match value {
+        text(written): .Some(text.Copy(written))
+        markup(written): .Some(text.Copy(written))
+        _: .None
+    }
+}
+
+fn isMarkup(value value) bool {
+    match value {
+        markup(written): true
+        _: false
+    }
+}
+
+// Works on two values.
+fn joined(
+    sign String,
+    left value,
+    right value,
+    data jsontree.Document
+) Result<value, String> {
+    if sign == "==" return .Ok(.truth(isSame(left, right, data)))
+    if sign == "!=" return .Ok(.truth(!isSame(left, right, data)))
+    if sign == "in" return isIn(left, right, data)
+    if sign == "not in" {
+        const found = isIn(left, right, data) else reason {
+            return .Err(reason)
+        }
+        return .Ok(.truth(!isTrue(found, data)))
+    }
+    if sign == "~" return chained(left, right, data)
+    const isOrder = sign == "<" || sign == ">" || sign == "<=" || sign == ">="
+    if isOrder return ordered(sign, left, right)
+    calculated(sign, left, right, data)
+}
+
+fn isSame(left value, right value, data jsontree.Document) bool {
+    const one = realOf(left)
+    const two = realOf(right)
+    if one.IsSome() && two.IsSome() return isLevel(left, right)
+    const first = textOf(left)
+    const second = textOf(right)
+    if first.IsSome() && second.IsSome() {
+        return isLevel(left, right)
+    }
+    sameOther(left, right, data)
+}
+
+fn isLevel(left value, right value) bool {
+    const order = orderOf(left, right) else {
+        return false
+    }
+    order == 0
+}
+
+fn sameOther(left value, right value, data jsontree.Document) bool {
+    match left {
+        truth(one): sameTruth(one, right)
+        nothing: isNothing(right)
+        node(one): sameNode(one, right, data)
+        _: false
+    }
+}
+
+fn sameTruth(one bool, right value) bool {
+    match right {
+        truth(two): one == two
+        _: false
+    }
+}
+
+fn sameNode(
+    one jsontree.Node,
+    right value,
+    data jsontree.Document
+) bool {
+    match right {
+        node(two): data.Same(one, data, two)
+        _: false
+    }
+}
+
+fn isNothing(value value) bool {
+    match value {
+        nothing: true
+        _: false
+    }
+}
+
+// Compares two numbers or two texts. Other values have no order.
+fn orderOf(left value, right value) Option<i64> {
+    if wholeOf(left).IsSome() && wholeOf(right).IsSome() {
+        return wholeOrder(left, right)
+    }
+    const one = realOf(left) else {
+        return textOrder(left, right)
+    }
+    const two = realOf(right) else {
+        return .None
+    }
+    .Some(signOf(one < two, one > two))
+}
+
+fn wholeOrder(left value, right value) Option<i64> {
+    const one = wholeOf(left) else {
+        return .None
+    }
+    const two = wholeOf(right) else {
+        return .None
+    }
+    .Some(signOf(one < two, one > two))
+}
+
+fn signOf(isLess bool, isMore bool) i64 {
+    if isLess return -1
+    if isMore return 1
+    0
+}
+
+fn textOrder(left value, right value) Option<i64> {
+    const one = textOf(left) else {
+        return .None
+    }
+    const two = textOf(right) else {
+        return .None
+    }
+    const order = octets.FromText(one).Compare(octets.FromText(two))
+    .Some(signOf(order < 0, order > 0))
+}
+
+fn ordered(
+    sign String,
+    left value,
+    right value
+) Result<value, String> {
+    const order = orderOf(left, right) else {
+        return .Err("the values have no order")
+    }
+    if sign == "<" return .Ok(.truth(order < 0))
+    if sign == ">" return .Ok(.truth(order > 0))
+    if sign == "<=" return .Ok(.truth(order <= 0))
+    .Ok(.truth(order >= 0))
+}
+
+fn isIn(
+    left value,
+    right value,
+    data jsontree.Document
+) Result<value, String> {
+    match right {
+        node(list): .Ok(.truth(holds(data, list, left)))
+        missing(name): .Ok(.truth(false))
+        _: {
+            const whole = textOf(right) else {
+                return .Err("only a text, a list or a map has parts")
+            }
+            const part = textOf(left) else {
+                return .Err("only a text can be in a text")
+            }
+            .Ok(.truth(text.Contains(whole, part)))
+        }
+    }
+}
+
+fn holds(
+    data jsontree.Document,
+    list jsontree.Node,
+    wanted value
+) bool {
+    var out = false
+    if data.Kind(list) == .Map {
+        const key = textOf(wanted) else {
+            return false
+        }
+        return data.Field(list, key).IsSome()
+    }
+    data.Each(
+        list,
+        fn(item jsontree.Node) void capture(data, wanted, &out) {
+            if !out && isSame(valueOf(data, item), wanted, data) {
+                out = true
+            }
+        }
+    )
+    out
+}
+
+// Puts two texts in a row. When one of them is HTML the other gets escapes.
+fn chained(
+    left value,
+    right value,
+    data jsontree.Document
+) Result<value, String> {
+    const one = written(left, data) else reason {
+        return .Err(reason)
+    }
+    const two = written(right, data) else reason {
+        return .Err(reason)
+    }
+    const isLeft = isMarkup(left)
+    const isRight = isMarkup(right)
+    if !isLeft && !isRight return .Ok(.text(one + two))
+    if isLeft && isRight return .Ok(.markup(one + two))
+    if isLeft return .Ok(.markup(one + Escape(two)))
+    .Ok(.markup(Escape(one) + two))
+}
+
+fn calculated(
+    sign String,
+    left value,
+    right value,
+    data jsontree.Document
+) Result<value, String> {
+    if sign == "+" && textOf(left).IsSome() && textOf(right).IsSome() {
+        return chained(left, right, data)
+    }
+    const one = realOf(left) else {
+        return .Err("only numbers can be calculated with")
+    }
+    const two = realOf(right) else {
+        return .Err("only numbers can be calculated with")
+    }
+    const isDivision = sign == "/" || sign == "//" || sign == "%"
+    if isDivision && two == 0.0 return .Err("nothing is divided by 0")
+    const first = wholeOf(left)
+    const second = wholeOf(right)
+    if first.IsSome() && second.IsSome() && sign != "/" {
+        return whole(sign, left, right)
+    }
+    .Ok(.float(real(sign, one, two)))
+}
+
+fn real(sign String, one f64, two f64) f64 {
+    if sign == "+" return one + two
+    if sign == "-" return one - two
+    if sign == "*" return one * two
+    if sign == "/" return one / two
+    const times = reals.Floor(one / two)
+    if sign == "//" return times
+    one - times * two
+}
+
+// Calculates with whole numbers, whose result must have room.
+fn whole(
+    sign String,
+    left value,
+    right value
+) Result<value, String> {
+    const one = wholeOf(left) else {
+        return .Err("no number")
+    }
+    const two = wholeOf(right) else {
+        return .Err("no number")
+    }
+    const about = real(sign, reals.Of(one), reals.Of(two))
+    if reals.Abs(about) > 9200000000000000000.0 {
+        return .Err("a number is too large")
+    }
+    if sign == "+" return .Ok(.integer(one + two))
+    if sign == "-" return .Ok(.integer(one - two))
+    if sign == "*" return .Ok(.integer(one * two))
+    // The rest has the sign of the divisor.
+    const rest = one % two
+    const isOff = rest != 0 && (rest < 0) != (two < 0)
+    if sign == "%" return .Ok(.integer(rest + two if isOff else rest))
+    const times = one / two
+    .Ok(.integer(times - 1 if isOff else times))
+}

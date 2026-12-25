@@ -1,0 +1,78 @@
+package template
+
+import jsontree
+import octets
+import std.format
+import std.fs
+
+fn caseFault(document jsontree.Document) String {
+    const root = document.Root()
+    const files = document.Field(root, "files") else {
+        return "no files"
+    }
+    var site = New()
+    var fault = ""
+    document.EachField(
+        files,
+        fn(
+            name String,
+            file jsontree.Node
+        ) void capture(document, &site, &fault) {
+            const source = stringOf(document, file)
+            const wrong = faultOf($site.Add(name, source))
+            if wrong != "" {
+                fault = wrong
+            }
+        }
+    )
+    const data = document.Field(root, "data") else {
+        return "no data"
+    }
+    const held = jsontree.Parse(document.TextOf(data)) else reason {
+        return reason
+    }
+    const wanted = document.String("text") else {
+        if fault != "" return ""
+        if faultOf(site.Render("main", held)) != "" return ""
+        return "no mistake was found"
+    }
+    if fault != "" return fault
+    const found = site.Render("main", held) else reason {
+        return reason
+    }
+    if found == wanted return ""
+    "gives\n" + found + "\nnot\n" + wanted
+}
+
+test "templates are written as Jinja2 does" {
+    const file = fs.ReadTextSync("testdata/cases.jsonl", 16777216) else {
+        panic("cannot read the cases")
+    }
+    const data = octets.FromText(file)
+    var from usize = 0
+    var seen = 0
+    var wrong = 0
+    var first = ""
+    while from < data.Len() {
+        const end = data.Find(10, from) else {
+            panic("the cases are cut short")
+        }
+        const line = part(data, from, end)
+        from = end + 1
+        const document = jsontree.Parse(line) else reason {
+            panic(reason)
+        }
+        const fault = caseFault(document)
+        if fault != "" {
+            wrong += 1
+            if wrong < 6 {
+                first += line + "\n" + fault + "\n\n"
+            }
+        }
+        seen += 1
+    }
+    if wrong > 0 {
+        panic(format.I64(i64.From(wrong)) + " wrong\n" + first)
+    }
+    expect(seen == 1500)
+}

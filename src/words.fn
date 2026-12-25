@@ -1,0 +1,160 @@
+package template
+
+import octets
+import std.text
+import vec
+
+enum sort {
+    name
+    integer
+    float
+    string
+    sign
+    end
+}
+
+// A word of an expression, such as a name or a sign.
+struct token {
+    sort sort
+    text String
+
+    fn copy(self) token {
+        token { sort = self.sort text = text.Copy(self.text) }
+    }
+}
+
+fn isDigit(code u64) bool {
+    code >= 48 && code <= 57
+}
+
+fn isNameStart(code u64) bool {
+    code == 95 || (code >= 65 && code <= 90) || (code >= 97 && code <= 122)
+}
+
+fn isBlank(code u64) bool {
+    code == 32 || (code >= 9 && code <= 13)
+}
+
+fn part(data octets.Octets, from usize, end usize) String {
+    const out = data.Part(from, end).Text() else {
+        return ""
+    }
+    out
+}
+
+// Splits an expression into words.
+struct splitter {
+    data octets.Octets
+    at usize
+
+    fn peek(self, more usize) u64 {
+        const place = self.at + more
+        if place >= self.data.Len() return 0
+        self.data.At(place)
+    }
+
+    fn next(&self) Result<token, String> {
+        while isBlank(self.peek(0)) {
+            self.at += 1
+        }
+        if self.at >= self.data.Len() {
+            return .Ok(token { sort = .end text = "" })
+        }
+        const code = self.peek(0)
+        if isNameStart(code) return .Ok(self.name())
+        if isDigit(code) return .Ok(self.number())
+        if code == 34 || code == 39 return self.string(code)
+        self.sign()
+    }
+
+    fn name(&self) token {
+        const from = self.at
+        while isNameStart(self.peek(0)) || isDigit(self.peek(0)) {
+            self.at += 1
+        }
+        token { sort = .name text = part(self.data, from, self.at) }
+    }
+
+    fn number(&self) token {
+        const from = self.at
+        var sort = sort.integer
+        while isDigit(self.peek(0)) {
+            self.at += 1
+        }
+        if self.peek(0) == 46 && isDigit(self.peek(1)) {
+            sort = .float
+            self.at += 1
+            while isDigit(self.peek(0)) {
+                self.at += 1
+            }
+        }
+        token { sort = sort text = part(self.data, from, self.at) }
+    }
+
+    fn string(&self, quote u64) Result<token, String> {
+        var out = octets.New()
+        self.at += 1
+        while self.at < self.data.Len() {
+            const code = self.peek(0)
+            self.at += 1
+            if code == quote {
+                const value = out.Text() else {
+                    return .Err("a text is not UTF-8")
+                }
+                return .Ok(token { sort = .string text = value })
+            }
+            if code == 92 {
+                out.Push(escapeOf(self.peek(0)))
+                self.at += 1
+            } else {
+                out.Push(code)
+            }
+        }
+        .Err("a text has no end")
+    }
+
+    fn sign(&self) Result<token, String> {
+        const two = part(self.data, self.at, least(self.at + 2, self.data))
+        const doubles = ["==", "!=", "<=", ">=", "//"]
+        for one in doubles {
+            if one == two {
+                self.at += 2
+                return .Ok(token { sort = .sign text = two })
+            }
+        }
+        const one = part(self.data, self.at, self.at + 1)
+        self.at += 1
+        const singles = octets.FromText("+-*/%~<>()[].,|:=")
+        if one == "" || singles.Find(self.data.At(self.at - 1), 0).IsNone() {
+            return .Err("a sign is not known")
+        }
+        .Ok(token { sort = .sign text = one })
+    }
+}
+
+fn least(end usize, data octets.Octets) usize {
+    if end < data.Len() return end
+    data.Len()
+}
+
+fn escapeOf(code u64) u64 {
+    if code == 110 return 10
+    if code == 116 return 9
+    if code == 114 return 13
+    code
+}
+
+fn split(source octets.Octets) Result<vec.Vec<token>, String> {
+    var from = splitter { data = source.Copy() at = 0 }
+    var out = vec.New<token>()
+    while true {
+        const next = from.next() else reason {
+            return .Err(reason)
+        }
+        if next.sort == .end {
+            break
+        }
+        out.Push($next)
+    }
+    .Ok(out)
+}

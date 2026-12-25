@@ -1,0 +1,469 @@
+package template
+
+import octets
+import std.format
+import std.text
+import vec
+
+enum deed {
+    text
+    print
+    set
+    // Goes to `b` when the value is not true.
+    branch
+    // Goes to `b`.
+    jump
+    // Does what follows up to `b` for every item, and what stands from there up
+    // to `c` when there are none.
+    loop
+    include
+    // Does what follows up to `b`, unless a template that extends this one has
+    // the block too.
+    block
+}
+
+struct order {
+    deed deed
+    text String
+    // Holds the second name of a loop.
+    name String
+    a usize
+    b usize
+    c usize
+    line u64
+}
+
+fn copyOrder(from order) order {
+    order {
+        deed = from.deed
+        text = text.Copy(from.text)
+        name = text.Copy(from.name)
+        a = from.a
+        b = from.b
+        c = from.c
+        line = from.line
+    }
+}
+
+// A template that was read.
+struct program {
+    name String
+    orders vec.Vec<order>
+    steps steps
+    parent String
+    blocks vec.Map<usize>
+    isHTML bool
+}
+
+// Reads the source of a template.
+struct maker {
+    data octets.Octets
+    at usize
+    line u64
+    // Counts lines up to here.
+    counted usize
+    // Tells that blanks before the next text are left out.
+    trims bool
+    depth u64
+    made program
+    // Holds the words of the last tag.
+    tag reader
+
+    fn put(&self, deed deed, word String, a usize) usize {
+        self.made.orders.Push(order {
+            deed = deed
+            text = text.Copy(word)
+            name = ""
+            a = a
+            b = 0
+            c = 0
+            line = self.line
+        })
+        self.made.orders.Len() - 1
+    }
+
+    fn patch(&self, at usize, b usize, c usize) void {
+        discard self.made.orders.Edit(
+            at,
+            fn(&order order) void capture(b, c) {
+                order.b = b
+                order.c = c
+            }
+        )
+    }
+
+    fn here(self) usize {
+        self.made.orders.Len()
+    }
+
+    // Counts the lines before a place.
+    fn count(&self, end usize) void {
+        while self.counted < end {
+            if self.data.At(self.counted) == 10 {
+                self.line += 1
+            }
+            self.counted += 1
+        }
+    }
+
+    // Finds the next opening sign, or the end.
+    fn opening(self) usize {
+        var at = self.at
+        while at + 1 < self.data.Len() {
+            const next = self.data.At(at + 1)
+            const isSign = next == 123 || next == 37 || next == 35
+            if self.data.At(at) == 123 && isSign return at
+            at += 1
+        }
+        self.data.Len()
+    }
+
+    fn putText(&self, end usize, trimsEnd bool) void {
+        var from = self.at
+        var last = end
+        while self.trims && from < last && isBlank(self.data.At(from)) {
+            from += 1
+        }
+        while trimsEnd && last > from && isBlank(self.data.At(last - 1)) {
+            last -= 1
+        }
+        self.trims = false
+        if from < last {
+            discard self.put(.text, part(self.data, from, last), 0)
+        }
+    }
+
+    // Reads the inside of a tag, and sets what stands after it. Signs inside of
+    // texts do not end it.
+    fn inside(&self, close u64) Result<octets.Octets, String> {
+        var from = self.at
+        if from < self.data.Len() && self.data.At(from) == 45 {
+            from += 1
+        }
+        var at = from
+        var quote u64 = 0
+        while at + 1 < self.data.Len() {
+            const code = self.data.At(at)
+            const isEnd = code == close && self.data.At(at + 1) == 125
+            if quote == 0 && isEnd {
+                const last = at
+                self.trims = last > from && self.data.At(last - 1) == 45
+                self.at = at + 2
+                const end = last - 1 if self.trims else last
+                return .Ok(self.data.Part(from, end))
+            }
+            if quote != 0 && code == 92 {
+                at += 1
+            }
+            const isQuote = code == 34 || code == 39
+            const isPlain = close != 35 && isQuote
+            if isPlain && quote == 0 {
+                quote = code
+            } else {
+                if code == quote {
+                    quote = 0
+                }
+            }
+            at += 1
+        }
+        .Err("a tag is not closed")
+    }
+
+    // Reads until a tag that ends this part, and returns its name, or nothing
+    // at the end of the source.
+    fn body(&self, ends [String]) Result<String, String> {
+        self.depth += 1
+        if self.depth > 60 return .Err("the parts are too deep")
+        while true {
+            const start = self.opening()
+            const isTrimmed = start + 2 < self.data.Len() &&
+                self.data.At(start + 2) == 45
+            self.putText(start, isTrimmed)
+            self.count(start)
+            if start == self.data.Len() {
+                self.at = start
+                break
+            }
+            const end = self.tagAt(start, ends) else reason {
+                return .Err(reason)
+            }
+            if end != "" {
+                self.depth -= 1
+                return .Ok(end)
+            }
+        }
+        self.depth -= 1
+        .Ok("")
+    }
+
+    // Reads the tag at a place. Returns its name when it ends the part.
+    fn tagAt(&self, start usize, ends [String]) Result<String, String> {
+        const kind = self.data.At(start + 1)
+        self.at = start + 2
+        const close = kind if kind != 123 else 125
+        const inside = self.inside(close) else reason {
+            return .Err(reason)
+        }
+        if kind == 35 return .Ok("")
+        const words = split(inside) else reason {
+            return .Err(reason)
+        }
+        self.tag.words = words
+        self.tag.at = 0
+        self.tag.depth = 0
+        var fault = ""
+        if kind == 123 {
+            fault = self.print()
+        } else {
+            const name = self.tag.name() else {
+                return .Err("a tag has no name")
+            }
+            if isOneOf(name, ends) return .Ok(name)
+            fault = self.statement(name)
+        }
+        if fault != "" return .Err(fault)
+        .Ok("")
+    }
+
+    // Reads an expression of the tag.
+    fn expression(&self) Result<usize, String> {
+        readChoice(&self.tag)
+    }
+
+    fn endFault(self) String {
+        if self.tag.isDone() return ""
+        "this is not understood: " + self.tag.peek().text
+    }
+
+    fn print(&self) String {
+        const at = self.expression() else reason {
+            return reason
+        }
+        discard self.put(.print, "", at)
+        self.endFault()
+    }
+
+    fn statement(&self, name String) String {
+        if name == "if" return self.condition()
+        if name == "for" return self.loop()
+        if name == "set" return self.assign()
+        if name == "block" return self.block()
+        if name == "raw" return self.raw()
+        if name == "include" || name == "extends" return self.other(name)
+        "the tag is not known here: " + text.Copy(name)
+    }
+
+    fn other(&self, kind String) String {
+        const next = self.tag.peek()
+        if next.sort != .string return "the name of a template is missing"
+        self.tag.at += 1
+        if kind == "include" {
+            discard self.put(.include, next.text, 0)
+            return self.endFault()
+        }
+        if self.made.parent != "" return "a template extends only one other"
+        self.made.parent = text.Copy(next.text)
+        self.endFault()
+    }
+
+    fn assign(&self) String {
+        const name = self.freeName() else reason {
+            return reason
+        }
+        if !self.tag.takes("=") return "a `=` is missing"
+        const value = self.expression() else reason {
+            return reason
+        }
+        discard self.put(.set, name, value)
+        self.endFault()
+    }
+
+    fn freeName(&self) Result<String, String> {
+        const name = self.tag.name() else reason {
+            return .Err(reason)
+        }
+        if isKept(name) || name == "loop" {
+            return .Err("a word of the language is no name: " + name)
+        }
+        .Ok(name)
+    }
+
+    fn condition(&self) String {
+        var jumps = vec.NewWords()
+        var end = "elif"
+        while end == "elif" {
+            const value = self.expression() else reason {
+                return reason
+            }
+            const wrong = self.endFault()
+            if wrong != "" return wrong
+            const branch = self.put(.branch, "", value)
+            const next = self.body(["elif", "else", "endif"]) else reason {
+                return reason
+            }
+            jumps.Push(u64.From(self.put(.jump, "", 0)))
+            self.patch(branch, self.here(), 0)
+            end = next
+        }
+        if end == "else" {
+            const next = self.body(["endif"]) else reason {
+                return reason
+            }
+            end = next
+        }
+        var at usize = 0
+        while at < jumps.Len() {
+            self.patch(usize.From(jumps.At(at)), self.here(), 0)
+            at += 1
+        }
+        if end == "" return "an `if` has no `endif`"
+        self.endFault()
+    }
+
+    fn loop(&self) String {
+        const first = self.freeName() else reason {
+            return reason
+        }
+        var second = ""
+        if self.tag.takes(",") {
+            const next = self.freeName() else reason {
+                return reason
+            }
+            second = next
+        }
+        if !self.tag.takes("in") return "an `in` is missing"
+        const value = self.expression() else reason {
+            return reason
+        }
+        const wrong = self.endFault()
+        if wrong != "" return wrong
+        const start = self.put(.loop, first, value)
+        discard self.made.orders.Edit(
+            start,
+            fn(&order order) void capture(second) {
+                order.name = text.Copy(second)
+            }
+        )
+        const next = self.body(["else", "endfor"]) else reason {
+            return reason
+        }
+        const middle = self.here()
+        var end = next
+        if end == "else" {
+            const last = self.body(["endfor"]) else reason {
+                return reason
+            }
+            end = last
+        }
+        self.patch(start, middle, self.here())
+        if end == "" return "a `for` has no `endfor`"
+        self.endFault()
+    }
+
+    fn block(&self) String {
+        const name = self.freeName() else reason {
+            return reason
+        }
+        const wrong = self.endFault()
+        if wrong != "" return wrong
+        if self.made.blocks.Has(name) return "a block is there twice: " + name
+        const start = self.put(.block, name, 0)
+        discard self.made.blocks.Set(text.Copy(name), start)
+        const end = self.body(["endblock"]) else reason {
+            return reason
+        }
+        self.patch(start, self.here(), 0)
+        if end == "" return "a block has no `endblock`"
+        discard self.tag.takes(name)
+        self.endFault()
+    }
+
+    // Takes everything up to `endraw` as text.
+    fn raw(&self) String {
+        const wrong = self.endFault()
+        if wrong != "" return wrong
+        const trims = self.trims
+        const start = self.at
+        while true {
+            const end = self.opening()
+            if end == self.data.Len() return "a `raw` has no `endraw`"
+            self.at = end + 2
+            const isTrimmed = self.at < self.data.Len() &&
+                self.data.At(self.at) == 45
+            if self.data.At(end + 1) == 37 && self.isRawEnd() {
+                const after = self.at
+                const next = self.trims
+                self.at = start
+                self.trims = trims
+                self.putText(end, isTrimmed)
+                self.at = after
+                self.trims = next
+                return ""
+            }
+            self.at = end + 1
+        }
+        ""
+    }
+
+    fn isRawEnd(&self) bool {
+        const inside = self.inside(37) else {
+            return false
+        }
+        trimmed(part(inside, 0, inside.Len())) == "endraw"
+    }
+}
+
+fn faultOf<T>($result Result<T, String>) String {
+    match result {
+        Ok(value): ""
+        Err(reason): reason
+    }
+}
+
+fn read(
+    name String,
+    source String,
+    isHTML bool
+) Result<program, String> {
+    var maker = maker {
+        data = octets.FromText(source)
+        at = 0
+        line = 1
+        counted = 0
+        trims = false
+        depth = 0
+        made = program {
+            name = text.Copy(name)
+            orders = vec.New<order>()
+            steps = steps { all = vec.New<step>() }
+            parent = ""
+            blocks = vec.NewMap<usize>()
+            isHTML = isHTML
+        }
+        tag = reader {
+            words = vec.New<token>()
+            at = 0
+            depth = 0
+            steps = steps { all = vec.New<step>() }
+        }
+    }
+    const end = maker.body([]) else reason {
+        return .Err(text.Copy(name) + ":" + format.U64(maker.line) + ": " +
+            reason)
+    }
+    done($maker)
+}
+
+fn done($from maker) Result<program, String> {
+    const maker {
+        data at line counted trims depth made tag
+    } = from
+    var out = made
+    out.steps = stepsOf($tag)
+    .Ok(out)
+}
+
+fn stepsOf($from reader) steps {
+    const reader { words at depth steps } = from
+    steps
+}

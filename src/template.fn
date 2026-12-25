@@ -1,0 +1,675 @@
+package template
+
+import jsontree
+import octets
+import std.format
+import std.parse
+import std.text
+import vec
+
+// A name that a loop or a `set` gave a value.
+struct binding {
+    name String
+    value value
+}
+
+// What changes while a template is written.
+struct state {
+    out vec.Text
+    names vec.Vec<binding>
+    // Holds the templates that extend each other, the first one asked for.
+    chain vec.Words
+    // Holds the block that is written, and which of the chain it is from.
+    block String
+    level usize
+    depth usize
+    isHTML bool
+    // Tells that a mistake was found, and that its text names the line.
+    isPlaced bool
+}
+
+// Where a template is written.
+struct spot {
+    program usize
+    from usize
+    end usize
+}
+
+// Templates that can use each other by their names.
+struct Templates {
+    all vec.Vec<program>
+    names vec.Map<usize>
+
+    // Reads a template for HTML. All values get escapes, but for those that
+    // went through `safe` or `json`. A template that has the name already is
+    // replaced. The error tells the line of a mistake.
+    fn Add(&self, name String, source String) Result<void, String> {
+        self.add(name, source, true)
+    }
+
+    // Reads a template for something else than HTML, such as a mail in plain
+    // text. Values get no escapes.
+    fn AddText(&self, name String, source String) Result<void, String> {
+        self.add(name, source, false)
+    }
+
+    fn add(
+        &self,
+        name String,
+        source String,
+        isHTML bool
+    ) Result<void, String> {
+        const made = read(name, source, isHTML) else reason {
+            return .Err(reason)
+        }
+        const old = self.names.At(name, same) else {
+            const at = self.all.Len()
+            discard self.names.Set(text.Copy(name), at)
+            self.all.Push($made)
+            return .Ok
+        }
+        discard self.all.Put(old, $made)
+        .Ok
+    }
+
+    // Writes a template with some data, which is a map. The error tells the
+    // template, the line, and what is wrong.
+    fn Render(
+        self,
+        name String,
+        data jsontree.Document
+    ) Result<String, String> {
+        const at = self.names.At(name, same) else {
+            return .Err("there is no template " + text.Copy(name))
+        }
+        var state = state {
+            out = vec.NewText()
+            names = vec.New<binding>()
+            chain = vec.NewWords()
+            block = ""
+            level = 0
+            depth = 0
+            isHTML = self.isHTML(at)
+            isPlaced = false
+        }
+        const fault = self.start(at, data, &state)
+        if fault != "" return .Err(fault)
+        .Ok(state.out.Take())
+    }
+
+    fn isHTML(self, at usize) bool {
+        var out = true
+        discard self.all.Visit(at, fn(one program) void capture(&out) {
+            out = one.isHTML
+        })
+        out
+    }
+
+    // Writes a template, or the one that it extends.
+    fn start(
+        self,
+        first usize,
+        data jsontree.Document,
+        &state state
+    ) String {
+        var chain = vec.NewWords()
+        var at = first
+        while true {
+            chain.Push(u64.From(at))
+            const parent = self.parentOf(at)
+            if parent == "" {
+                break
+            }
+            if chain.Len() > 30 return "the templates extend each other"
+            const next = self.names.At(parent, same) else {
+                return "there is no template " + parent
+            }
+            at = next
+        }
+        const before = state.chain.Copy()
+        state.chain = chain
+        const end = self.lengthOf(at)
+        const spot = spot { program = at from = 0 end = end }
+        const fault = self.run(spot, data, &state)
+        state.chain = before
+        fault
+    }
+
+    fn parentOf(self, at usize) String {
+        var out = ""
+        discard self.all.Visit(at, fn(one program) void capture(&out) {
+            out = text.Copy(one.parent)
+        })
+        out
+    }
+
+    fn lengthOf(self, at usize) usize {
+        var out usize = 0
+        discard self.all.Visit(at, fn(one program) void capture(&out) {
+            out = one.orders.Len()
+        })
+        out
+    }
+
+    fn orderAt(self, program usize, at usize) order {
+        var out Option<order> = .None
+        discard self.all.Visit(
+            program,
+            fn(one program) void capture(at, &out) {
+                out = one.orders.At(at, copyOrder)
+            }
+        )
+        const found = out else {
+            panic("an order is missing")
+        }
+        found
+    }
+
+    fn stepAt(self, program usize, at usize) step {
+        var out Option<step> = .None
+        discard self.all.Visit(
+            program,
+            fn(one program) void capture(at, &out) {
+                out = one.steps.all.At(at, copyStep)
+            }
+        )
+        const found = out else {
+            panic("a step is missing")
+        }
+        found
+    }
+
+    fn placed(self, program usize, order order, reason String) String {
+        var name = ""
+        discard self.all.Visit(program, fn(one program) void capture(&name) {
+            name = text.Copy(one.name)
+        })
+        name + ":" + format.U64(order.line) + ": " + text.Copy(reason)
+    }
+
+    fn run(
+        self,
+        spot spot,
+        data jsontree.Document,
+        &state state
+    ) String {
+        state.depth += 1
+        if state.depth > 60 return "the templates include each other"
+        var at = spot.from
+        while at < spot.end {
+            const order = self.orderAt(spot.program, at)
+            const next = self.obey(order, at, spot.program, data, &state)
+            const place = next else reason {
+                // What went wrong deeper has its place already.
+                if state.isPlaced return text.Copy(reason)
+                state.isPlaced = true
+                return self.placed(spot.program, order, reason)
+            }
+            at = place
+        }
+        state.depth -= 1
+        ""
+    }
+
+    // Does one order, and returns the place of the next.
+    fn obey(
+        self,
+        order order,
+        at usize,
+        program usize,
+        data jsontree.Document,
+        &state state
+    ) Result<usize, String> {
+        match order.deed {
+            text: {
+                state.put(order.text)
+                .Ok(at + 1)
+            }
+            jump: .Ok(order.b)
+            include: {
+                const name = text.Copy(order.text)
+                const other = self.names.At(name, same) else {
+                    return .Err("there is no template " + text.Copy(name))
+                }
+                const count = state.names.Len()
+                const block = text.Copy(state.block)
+                const level = state.level
+                const fault = self.start(other, data, &state)
+                if fault != "" return .Err(fault)
+                state.names.Truncate(count)
+                state.block = block
+                state.level = level
+                .Ok(at + 1)
+            }
+            block: {
+                const fault = self.block(order.text, 0, data, &state)
+                if fault != "" return .Err(fault)
+                .Ok(order.b)
+            }
+            _: self.useValue(order, at, program, data, &state)
+        }
+    }
+
+    fn useValue(
+        self,
+        order order,
+        at usize,
+        program usize,
+        data jsontree.Document,
+        &state state
+    ) Result<usize, String> {
+        const value = self.value(program, order.a, data, &state) else reason {
+            return .Err(reason)
+        }
+        match order.deed {
+            print: {
+                const out = written(value, data) else reason {
+                    return .Err(reason)
+                }
+                const isPlain = isMarkup(value) || !state.isHTML
+                if isPlain {
+                    state.put(out)
+                } else {
+                    state.put(Escape(out))
+                }
+                .Ok(at + 1)
+            }
+            set: {
+                state.bind(order.text, $value)
+                .Ok(at + 1)
+            }
+            branch: {
+                if isTrue(value, data) return .Ok(at + 1)
+                .Ok(order.b)
+            }
+            _: self.loop(order, at, program, value, data, &state)
+        }
+    }
+
+    // Writes a block of the first template of the chain that has it, from a
+    // level on.
+    fn block(
+        self,
+        name String,
+        from usize,
+        data jsontree.Document,
+        &state state
+    ) String {
+        var level = from
+        while level < state.chain.Len() {
+            const program = usize.From(state.chain.At(level))
+            const start = self.blockAt(program, name)
+            match start {
+                Some(at): {
+                    const end = self.orderAt(program, at).b
+                    const block = text.Copy(state.block)
+                    const before = state.level
+                    const count = state.names.Len()
+                    state.block = text.Copy(name)
+                    state.level = level
+                    const spot = spot {
+                        program = program
+                        from = at + 1
+                        end = end
+                    }
+                    const fault = self.run(spot, data, &state)
+                    state.block = block
+                    state.level = before
+                    state.names.Truncate(count)
+                    return fault
+                }
+                None: {}
+            }
+            level += 1
+        }
+        "no template below has the block " + text.Copy(name)
+    }
+
+    fn blockAt(self, program usize, name String) Option<usize> {
+        var out Option<usize> = .None
+        discard self.all.Visit(
+            program,
+            fn(one program) void capture(name, &out) {
+                out = one.blocks.At(name, same)
+            }
+        )
+        out
+    }
+
+    fn loop(
+        self,
+        order order,
+        at usize,
+        program usize,
+        list value,
+        data jsontree.Document,
+        &state state
+    ) Result<usize, String> {
+        const items = itemsOf(list, data) else reason {
+            return .Err(reason)
+        }
+        if items.keys.Len() == 0 {
+            const spot = spot {
+                program = program
+                from = order.b
+                end = order.c
+            }
+            const fault = self.run(spot, data, &state)
+            if fault != "" return .Err(fault)
+            return .Ok(order.c)
+        }
+        const count = state.names.Len()
+        var place usize = 0
+        while place < items.keys.Len() {
+            const round = round { at = place count = items.keys.Len() }
+            state.bind("loop", .loop(round))
+            const key = argument(items.keys, place)
+            if order.name == "" {
+                const isMap = items.isMap
+                const item = argument(items.values, place)
+                state.bind(order.text, key if isMap else item)
+            } else {
+                state.bind(order.text, $key)
+                state.bind(order.name, argument(items.values, place))
+            }
+            const spot = spot {
+                program = program
+                from = at + 1
+                end = order.b
+            }
+            const fault = self.run(spot, data, &state)
+            if fault != "" return .Err(fault)
+            state.names.Truncate(count)
+            place += 1
+        }
+        .Ok(order.c)
+    }
+
+    fn value(
+        self,
+        program usize,
+        at usize,
+        data jsontree.Document,
+        &state state
+    ) Result<value, String> {
+        const step = self.stepAt(program, at)
+        match step.act {
+            text: .Ok(.text(text.Copy(step.text)))
+            integer: .Ok(integerOf(step.text))
+            float: .Ok(floatOf(step.text))
+            yes: .Ok(.truth(true))
+            no: .Ok(.truth(false))
+            nothing: .Ok(.nothing)
+            name: .Ok(state.find(step.text, data))
+            super: self.super(data, &state)
+            _: self.part(step, program, data, &state)
+        }
+    }
+
+    // Writes the same block of the template that this one extends.
+    fn super(
+        self,
+        data jsontree.Document,
+        &state state
+    ) Result<value, String> {
+        if state.block == "" return .Err("`super` stands only in a block")
+        const before = state.out.Take()
+        const name = text.Copy(state.block)
+        const fault = self.block(name, state.level + 1, data, &state)
+        const inner = state.out.Take()
+        state.out.Add(before)
+        if fault != "" return .Err(fault)
+        .Ok(.markup(inner))
+    }
+
+    fn part(
+        self,
+        step step,
+        program usize,
+        data jsontree.Document,
+        &state state
+    ) Result<value, String> {
+        const first = self.value(program, step.a, data, &state) else reason {
+            return .Err(reason)
+        }
+        const is = isTrue(first, data)
+        match step.act {
+            field: .Ok(fieldOf(first, step.text, data))
+            not: .Ok(.truth(!is))
+            minus: joined("-", .integer(0), first, data)
+            isDefined: .Ok(.truth(!isMissing(first)))
+            isNothing: .Ok(.truth(isNothing(first)))
+            and: {
+                if !is return .Ok(first)
+                self.value(program, step.b, data, &state)
+            }
+            or: {
+                if is return .Ok(first)
+                self.value(program, step.b, data, &state)
+            }
+            choice: {
+                const next = step.b if is else step.c
+                self.value(program, next, data, &state)
+            }
+            filter: self.filter(step, first, program, data, &state)
+            _: {
+                const second = self.value(
+                    program,
+                    step.b,
+                    data,
+                    &state
+                ) else reason {
+                    return .Err(reason)
+                }
+                if step.act == .item return itemOf(first, second, data)
+                joined(step.text, first, second, data)
+            }
+        }
+    }
+
+    fn filter(
+        self,
+        step step,
+        first value,
+        program usize,
+        data jsontree.Document,
+        &state state
+    ) Result<value, String> {
+        var more = vec.New<value>()
+        var at usize = 0
+        while at < step.more.Len() {
+            const place = usize.From(step.more.At(at))
+            const one = self.value(program, place, data, &state) else reason {
+                return .Err(reason)
+            }
+            more.Push($one)
+            at += 1
+        }
+        filtered(step.text, first, more, data)
+    }
+}
+
+methods state {
+    fn put(&self, value String) void {
+        self.out.Add(value)
+    }
+
+    fn bind(&self, name String, $value value) void {
+        self.names.Push(binding { name = text.Copy(name) value = value })
+    }
+
+    fn find(self, name String, data jsontree.Document) value {
+        var at = self.names.Len()
+        var out Option<value> = .None
+        while at > 0 && out.IsNone() {
+            at -= 1
+            discard self.names.Visit(
+                at,
+                fn(one binding) void capture(name, &out) {
+                    if text.Equal(one.name, name) {
+                        out = .Some(copyValue(one.value))
+                    }
+                }
+            )
+        }
+        const found = out else {
+            const node = data.Field(data.Root(), name) else {
+                return .missing(text.Copy(name))
+            }
+            return valueOf(data, node)
+        }
+        found
+    }
+}
+
+fn same(value usize) usize {
+    value
+}
+
+fn copyStep(from step) step {
+    step {
+        act = from.act
+        text = text.Copy(from.text)
+        a = from.a
+        b = from.b
+        c = from.c
+        more = from.more.Copy()
+    }
+}
+
+fn integerOf(written String) value {
+    const out = parse.I64(written) else {
+        return .nothing
+    }
+    .integer(out)
+}
+
+fn floatOf(written String) value {
+    const out = parse.F64(written) else {
+        return .nothing
+    }
+    .float(out)
+}
+
+fn isMissing(value value) bool {
+    match value {
+        missing(name): true
+        _: false
+    }
+}
+
+fn fieldOf(from value, name String, data jsontree.Document) value {
+    match from {
+        node(node): {
+            if data.Kind(node) == .List {
+                return placeOf(node, integerOf(name), name, data)
+            }
+            const field = data.Field(node, name) else {
+                return .missing(text.Copy(name))
+            }
+            valueOf(data, field)
+        }
+        loop(round): roundField(round, name)
+        missing(path): .missing(text.Copy(path) + "." + text.Copy(name))
+        _: .missing(text.Copy(name))
+    }
+}
+
+fn placeOf(
+    list jsontree.Node,
+    place value,
+    name String,
+    data jsontree.Document
+) value {
+    const wanted = wholeOf(place) else {
+        return .missing(text.Copy(name))
+    }
+    const count = octets.Signed(u64.From(data.Len(list)))
+    // Places below zero count from the end.
+    const at = wanted + count if wanted < 0 else wanted
+    if at < 0 || at >= count return .missing(text.Copy(name))
+    const item = data.Item(list, usize.From(octets.Unsigned(at))) else {
+        return .missing(text.Copy(name))
+    }
+    valueOf(data, item)
+}
+
+fn roundField(round round, name String) value {
+    const at = octets.Signed(u64.From(round.at))
+    const count = octets.Signed(u64.From(round.count))
+    if name == "index" return .integer(at + 1)
+    if name == "index0" return .integer(at)
+    if name == "first" return .truth(at == 0)
+    if name == "last" return .truth(at + 1 == count)
+    if name == "length" return .integer(count)
+    .missing("loop." + text.Copy(name))
+}
+
+fn itemOf(
+    from value,
+    place value,
+    data jsontree.Document
+) Result<value, String> {
+    const name = written(place, data) else reason {
+        return .Err(reason)
+    }
+    .Ok(fieldOf(from, name, data))
+}
+
+struct items {
+    keys vec.Vec<value>
+    values vec.Vec<value>
+    isMap bool
+}
+
+// Lists what a loop goes through. A loop over a list with two names has the
+// places as keys.
+fn itemsOf(
+    list value,
+    data jsontree.Document
+) Result<items, String> {
+    var out = items {
+        keys = vec.New<value>()
+        values = vec.New<value>()
+        isMap = false
+    }
+    match list {
+        nothing: {}
+        missing(name): {
+            return .Err(text.Copy(name) + " is not there")
+        }
+        node(node): {
+            if data.Kind(node) == .Map {
+                out.isMap = true
+                data.EachField(
+                    node,
+                    fn(
+                        key String,
+                        item jsontree.Node
+                    ) void capture(data, &out) {
+                        out.keys.Push(.text(text.Copy(key)))
+                        out.values.Push(valueOf(data, item))
+                    }
+                )
+                return .Ok(out)
+            }
+            data.Each(
+                node,
+                fn(item jsontree.Node) void capture(data, &out) {
+                    const at = octets.Signed(u64.From(out.keys.Len()))
+                    out.keys.Push(.integer(at))
+                    out.values.Push(valueOf(data, item))
+                }
+            )
+        }
+        _: {
+            return .Err("a loop needs a list or a map")
+        }
+    }
+    .Ok(out)
+}
+
+// Starts without templates.
+fn New() Templates {
+    Templates { all = vec.New<program>() names = vec.NewMap<usize>() }
+}

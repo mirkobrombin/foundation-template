@@ -1,0 +1,119 @@
+package template
+
+import jsontree
+import std.text
+import vec
+
+fn dataOf(source String) jsontree.Document {
+    const out = jsontree.Parse(source) else reason {
+        panic(reason)
+    }
+    out
+}
+
+// Writes one template, or gives the mistake.
+fn made(source String, data String) String {
+    var site = New()
+    const fault = faultOf(site.Add("page", source))
+    if fault != "" return fault
+    match site.Render("page", dataOf(data)) {
+        Ok(written): written
+        Err(reason): reason
+    }
+}
+
+test "values get escapes" {
+    const data = "{\"a\":\"<i>'x' & \\\"y\\\"</i>\",\"b\":[\"</script>\"]}"
+    const plain = "&lt;i&gt;&#39;x&#39; &amp; &#34;y&#34;&lt;/i&gt;"
+    expect(made("{{ a }}", data) == plain)
+    expect(made("{{ a|escape|escape }}", data) == plain)
+    expect(made("{{ a|safe }}", data) == "<i>'x' & \"y\"</i>")
+    const script = "[\"\\u003c/script\\u003e\"]"
+    expect(made("{{ b|json }}", data) == script)
+    expect(made("{{ 'a'|safe ~ '<' }}", data) == "a&lt;")
+    expect(made("{{ '<'|safe|upper }}", data) == "&lt;")
+    var site = New()
+    expect(faultOf(site.AddText("mail", "Hi {{ a }}")) == "")
+    const mail = site.Render("mail", dataOf("{\"a\":\"<b>\"}")) else reason {
+        panic(reason)
+    }
+    expect(mail == "Hi <b>")
+}
+
+test "filters change values" {
+    const data = "{\"a\":\"grüße\",\"n\":-2.345," +
+        "\"l\":[1,\"b\",true],\"e\":null}"
+    expect(made("{{ a|upper }} {{ a|title }}", data) == "GRÜSSE Grüße")
+    expect(made("{{ a|truncate(3) }} {{ a|length }}", data) == "gr… 5")
+    expect(made("{{ a|truncate(5) }}", data) == "grüße")
+    expect(made("{{ n|abs|fixed(2) }}", data) == "2.35")
+    expect(made("{{ l|join(', ') }}", data) == "1, b, true")
+    expect(made("{{ e|default('no') }}{{ x|default(1) }}", data) == "no1")
+    expect(made("{{ 'a b&c'|url }}", data) == "a%20b%26c")
+    expect(made("{{ l|last }}{{ l[-1] }}{{ l.0 }}", data) == "truetrue1")
+}
+
+test "mistakes tell their place" {
+    const none = "{}"
+    expect(made("a\n\n{{ x }}", none) == "page:3: x is not there")
+    expect(made("{{ x.y.z }}", none) == "page:1: x.y.z is not there")
+    expect(made("\n{% if 1 %}", none) == "page:2: an `if` has no `endif`")
+    expect(made("{% for a in 1 %}{% endfor %}", none) ==
+        "page:1: a loop needs a list or a map")
+    expect(made("{{ 1 / 0 }}", none) == "page:1: nothing is divided by 0")
+    const large = "{{ 9223372036854775807 + 1 }}"
+    expect(made(large, none) == "page:1: a number is too large")
+    expect(made("{{ 'a'|loud }}", none) ==
+        "page:1: the filter is not known: loud")
+    expect(made("{{ 'a'|join }}", none) ==
+        "page:1: the filter join takes 1 values")
+}
+
+test "broken templates are refused" {
+    const all = [
+        "{{", "{{ }}", "{{ 1 1 }}", "{% %}", "{% endif %}", "{% if %}",
+        "{% for in x %}{% endfor %}", "{% for if in x %}{% endfor %}",
+        "{% set loop = 1 %}", "{% block a %}", "{{ (1 }}", "{{ a[1 }}",
+        "{{ 'a }}", "{# a", "{% raw %} {% endif %}", "{{ a. }}", "{{ ! }}",
+        "{{ 1 < 2 < 3 }}", "{{ a|default(1 2) }}", "{{ a is odd }}",
+        "{% block a %}{% endblock %}{% block a %}{% endblock %}",
+        "{% extends 'a' %}{% extends 'b' %}", "{{ 99999999999999999999 }}"
+    ]
+    for one in all {
+        var site = New()
+        const fault = faultOf(site.Add("page", one))
+        if !text.StartsWith(fault, "page:1: ") {
+            panic(text.Copy(one) + " gives " + fault)
+        }
+    }
+}
+
+test "deep and endless templates end" {
+    var deep = vec.NewText()
+    var at = 0
+    while at < 100000 {
+        deep.Add("(")
+        at += 1
+    }
+    const source = "{{ " + deep.Take() + " }}"
+    expect(made(source, "{}") == "page:1: an expression is too deep")
+    expect(made("{% include 'page' %}", "{}") ==
+        "page:1: the templates include each other")
+    const itself = "{% extends 'page' %}"
+    expect(text.Contains(made(itself, "{}"), "extend each other"))
+}
+
+test "a mistake in an included template names that one" {
+    var site = New()
+    expect(faultOf(site.Add("page", "\n\n{% include 'part' %}")) == "")
+    expect(faultOf(site.Render("page", dataOf("{}"))) ==
+        "page:3: there is no template part")
+    expect(faultOf(site.Add("part", "\n{{ who }}")) == "")
+    const missing = "part:2: who is not there"
+    expect(faultOf(site.Render("page", dataOf("{}"))) == missing)
+    expect(faultOf(site.Add("part", "Hello {{ who }}")) == "")
+    const greeting = site.Render("page", dataOf("{\"who\":\"Bo\"}")) else {
+        panic("no page")
+    }
+    expect(greeting == "\n\nHello Bo")
+}
