@@ -100,7 +100,7 @@ fn written(value value, data jsontree.Document) Result<String, String> {
         nothing: .Ok("")
         truth(is): .Ok("true" if is else "false")
         integer(number): .Ok(format.I64(number))
-        float(number): .Ok(reals.Shortest(number))
+        float(number): .Ok(realText(number))
         text(written): .Ok(text.Copy(written))
         markup(written): .Ok(text.Copy(written))
         node(node): .Ok(data.TextOf(node))
@@ -419,4 +419,12 @@ fn whole(
     if sign == "%" return .Ok(.integer(rest + two if isOff else rest))
     const times = one / two
     .Ok(.integer(times - 1 if isOff else times))
+}
+
+// Writes a number in the shortest way that reads back the same, or as `inf`,
+// `-inf` or `nan`.
+fn realText(value f64) String {
+    const words = reals.Shortest(value)
+    if words != "" return words
+    reals.General(value, 17)
 }
